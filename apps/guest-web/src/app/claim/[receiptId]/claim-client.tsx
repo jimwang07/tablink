@@ -1,8 +1,19 @@
 'use client';
 
-import { useState, useCallback, useEffect, useMemo } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { getSupabaseClient } from '@/lib/supabase';
-import type { RealtimePostgresChangesPayload } from '@supabase/supabase-js';
+import {
+  isGuestLinkError,
+  type GuestReceiptResponse,
+  type GuestReceiptState,
+  type GuestSessionResponse,
+  type ItemClaim,
+  type OwnerProfile,
+  type Participant,
+  type Receipt,
+  type ReceiptAdjustment,
+  type ReceiptItem,
+} from './guest-types';
 
 const colors = {
   background: '#080A0C',
@@ -20,71 +31,59 @@ const colors = {
 const FACE_EMOJIS = ['😀', '😄', '😁', '😆', '😎', '🤠', '🥸', '🤓', '😋', '😜', '🤪', '🥳'];
 const COLORS = ['#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', '#FFEAA7', '#DDA0DD', '#98D8C8', '#F7DC6F', '#74B9FF', '#FD79A8'];
 
-type ReceiptItem = {
-  id: string;
-  label: string;
-  price_cents: number;
-  quantity: number;
-  position: number | null;
-};
-
-type Receipt = {
-  id: string;
-  merchant_name: string | null;
-  receipt_date: string | null;
-  subtotal_cents: number;
-  tax_cents: number;
-  tip_cents: number;
-  total_cents: number;
-  raw_payload: {
-    adjustments?: Array<{
-      type: 'discount' | 'fee' | 'other';
-      label: string;
-      amount: number;
-    }>;
-  } | null;
-  status: string;
-};
-
-type ReceiptAdjustment = {
-  type: 'discount' | 'fee' | 'other';
-  label: string;
-  amount: number;
-};
-
-type ItemClaim = {
-  id: string;
-  item_id: string;
-  participant_id: string;
-  portion: number;
-  amount_cents: number;
-};
-
-type Participant = {
-  id: string;
-  display_name: string;
-  emoji: string | null;
-  color_token: string | null;
-  role?: 'owner' | 'guest';
-  payment_status?: string;
-  phone?: string | null;
-};
-
-type OwnerProfile = {
-  display_name: string | null;
-  venmo_handle: string | null;
-  cashapp_handle: string | null;
-  paypal_handle: string | null;
-};
-
 type Props = {
-  receiptId: string;
-  receipt: Receipt;
-  items: ReceiptItem[];
-  initialClaims: ItemClaim[];
-  initialParticipants: Participant[];
-  ownerProfile: OwnerProfile | null;
+  shortCode: string;
+  initialState: GuestReceiptState;
 };
+
+const GUEST_TOKEN_STORAGE_PREFIX = 'tablink:guest-token:';
+const LINK_ERROR_MESSAGE = 'This link is no longer active.';
+const SESSION_EXPIRED_MESSAGE = 'Your guest session has ended. Please pick your name again.';
+
+const GUEST_ERROR_MESSAGES: Record<string, string> = {
+  already_paid: 'You have already paid and can no longer change your claims.',
+  item_fully_claimed: 'This item has already been fully claimed.',
+  item_not_found: 'This item is no longer on the receipt.',
+  claim_not_found: 'That claim no longer exists.',
+  participant_unavailable: 'Someone already continued as that guest. Pick another name or join as someone new.',
+  invalid_name: 'Please enter a name up to 60 characters.',
+  invalid_phone: 'Please enter a shorter phone number.',
+  invalid_guest_token: SESSION_EXPIRED_MESSAGE,
+};
+
+function readStoredGuestToken(shortCode: string): string | null {
+  try {
+    return window.localStorage.getItem(`${GUEST_TOKEN_STORAGE_PREFIX}${shortCode}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredGuestToken(shortCode: string, token: string | null) {
+  try {
+    const key = `${GUEST_TOKEN_STORAGE_PREFIX}${shortCode}`;
+    if (token) {
+      window.localStorage.setItem(key, token);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage unavailable (private mode etc.) — the session just won't survive a reload.
+  }
+}
+
+async function callGuestRpc<T>(fn: string, args: Record<string, unknown>): Promise<T> {
+  const { data, error } = await getSupabaseClient().rpc(fn, args);
+  if (error) throw error;
+  return data as T;
+}
+
+/** Map an error raised by a guest RPC (e.g. `raise exception 'already_paid'`) to UI copy. */
+function guestErrorMessage(err: unknown, fallback: string): string {
+  const message = typeof err === 'object' && err && 'message' in err ? String((err as { message: unknown }).message) : '';
+  if (message.startsWith('link_')) return LINK_ERROR_MESSAGE;
+  return GUEST_ERROR_MESSAGES[message] ?? fallback;
+}
 
 function formatCents(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
@@ -97,11 +96,6 @@ function formatQuantity(value: number): string {
 function calculateClaimAmountCents(item: ReceiptItem, portion: number): number {
   const quantity = item.quantity > 0 ? item.quantity : 1;
   return Math.round((item.price_cents * portion) / quantity);
-}
-
-function calculateClaimPortion(item: ReceiptItem, amountCents: number): number {
-  if (item.price_cents <= 0) return 0;
-  return (amountCents * (item.quantity > 0 ? item.quantity : 1)) / item.price_cents;
 }
 
 function formatDate(dateString: string | null): string {
@@ -318,19 +312,13 @@ function PaymentLinkAction({
   );
 }
 
-export function ClaimPageClient({
-  receiptId,
-  receipt: initialReceipt,
-  items: initialItems,
-  initialClaims,
-  initialParticipants,
-  ownerProfile,
-}: Props) {
-  const [receipt, setReceipt] = useState<Receipt>(initialReceipt);
-  const [items, setItems] = useState<ReceiptItem[]>(initialItems);
-  const [claims, setClaims] = useState<ItemClaim[]>(initialClaims);
-  const [participants, setParticipants] = useState<Participant[]>(initialParticipants);
-  const [currentParticipant, setCurrentParticipant] = useState<Participant | null>(null);
+export function ClaimPageClient({ shortCode, initialState }: Props) {
+  const [receipt, setReceipt] = useState<Receipt>(initialState.receipt);
+  const [items, setItems] = useState<ReceiptItem[]>(initialState.items);
+  const [claims, setClaims] = useState<ItemClaim[]>(initialState.claims);
+  const [participants, setParticipants] = useState<Participant[]>(initialState.participants);
+  const [ownerProfile, setOwnerProfile] = useState<OwnerProfile | null>(initialState.owner_profile);
+  const [meId, setMeId] = useState<string | null>(null);
   const [guestName, setGuestName] = useState('');
   const [guestPhone, setGuestPhone] = useState('');
   const [isJoining, setIsJoining] = useState(false);
@@ -338,14 +326,18 @@ export function ClaimPageClient({
   const [claimingItemId, setClaimingItemId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isMarkingPaid, setIsMarkingPaid] = useState(false);
-  const [paymentStatus, setPaymentStatus] = useState<'unpaid' | 'paid'>('unpaid');
   const [copiedAmount, setCopiedAmount] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [selectedPaymentOption, setSelectedPaymentOption] = useState<PaymentOption | null>(null);
   const [coverEditor, setCoverEditor] = useState<{ itemId: string; claimId: string } | null>(null);
   const [customCoverInput, setCustomCoverInput] = useState('');
-  const itemIds = useMemo(() => items.map((item) => item.id), [items]);
-  const itemIdSet = useMemo(() => new Set(itemIds), [itemIds]);
+  const guestTokenRef = useRef<string | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const currentParticipant = useMemo(
+    () => (meId ? participants.find((participant) => participant.id === meId) ?? null : null),
+    [meId, participants]
+  );
 
   const coverEditorItem = coverEditor ? items.find((item) => item.id === coverEditor.itemId) : undefined;
   const coverEditorClaim = coverEditor ? claims.find((claim) => claim.id === coverEditor.claimId) : undefined;
@@ -363,161 +355,109 @@ export function ClaimPageClient({
     coverEditorItem && coverEditorClaim
       ? calculateClaimAmountCents(coverEditorItem, Number(coverEditorClaim.portion || 0))
       : 0;
-  const hasCurrentParticipantPaid = currentParticipant?.payment_status === 'paid' || paymentStatus === 'paid';
+  const hasCurrentParticipantPaid = currentParticipant?.payment_status === 'paid';
 
-  const refreshRealtimeState = useCallback(async () => {
-    const supabase = getSupabaseClient();
+  const clearGuestSession = useCallback(() => {
+    guestTokenRef.current = null;
+    writeStoredGuestToken(shortCode, null);
+    setMeId(null);
+  }, [shortCode]);
 
-    const [receiptResult, itemsResult, participantsResult] = await Promise.all([
-      supabase
-        .from('receipts')
-        .select('id, merchant_name, receipt_date, subtotal_cents, tax_cents, tip_cents, total_cents, raw_payload, status')
-        .eq('id', receiptId)
-        .single(),
-      supabase
-        .from('receipt_items')
-        .select('id, label, price_cents, quantity, position')
-        .eq('receipt_id', receiptId)
-        .order('position', { ascending: true }),
-      supabase
-        .from('receipt_participants')
-        .select('id, display_name, emoji, color_token, role, payment_status, phone')
-        .eq('receipt_id', receiptId),
-    ]);
+  /** Apply a state snapshot returned by any guest RPC. */
+  const applyState = useCallback(
+    (response: GuestReceiptResponse) => {
+      if (isGuestLinkError(response)) {
+        setError(LINK_ERROR_MESSAGE);
+        return;
+      }
 
-    if (!receiptResult.error && receiptResult.data) {
-      setReceipt(receiptResult.data as Receipt);
-    }
+      setReceipt(response.receipt);
+      setItems(response.items);
+      setClaims(response.claims);
+      setParticipants(response.participants);
+      setOwnerProfile(response.owner_profile);
 
-    const nextItems = !itemsResult.error && itemsResult.data ? (itemsResult.data as ReceiptItem[]) : items;
-    if (!itemsResult.error && itemsResult.data) {
-      setItems(nextItems);
-    }
+      if (guestTokenRef.current && !response.me) {
+        // Token no longer matches anyone (e.g. the host removed this guest).
+        clearGuestSession();
+      } else {
+        setMeId(response.me);
+      }
+    },
+    [clearGuestSession]
+  );
 
-    const nextItemIds = nextItems.map((item) => item.id);
-    const claimsResult =
-      nextItemIds.length > 0
-        ? await supabase
-            .from('item_claims')
-            .select('id, item_id, participant_id, portion, amount_cents')
-            .in('item_id', nextItemIds)
-        : { data: [], error: null };
+  const handleRpcError = useCallback(
+    (err: unknown, fallback: string) => {
+      const message = guestErrorMessage(err, fallback);
+      if (message === SESSION_EXPIRED_MESSAGE) {
+        clearGuestSession();
+      }
+      setError(message);
+    },
+    [clearGuestSession]
+  );
 
-    if (!claimsResult.error && claimsResult.data) {
-      setClaims(claimsResult.data as ItemClaim[]);
-    }
-
-    if (!participantsResult.error && participantsResult.data) {
-      setParticipants(participantsResult.data as Participant[]);
-      setCurrentParticipant((current) => {
-        if (!current) return current;
-        const updated = (participantsResult.data as Participant[]).find((participant) => participant.id === current.id);
-        return updated ? { ...current, ...updated } : current;
+  const refreshState = useCallback(async () => {
+    try {
+      const data = await callGuestRpc<GuestReceiptResponse>('guest_get_receipt', {
+        p_short_code: shortCode,
+        p_token: guestTokenRef.current,
       });
+      applyState(data);
+    } catch (err) {
+      console.error('Failed to refresh receipt:', err);
     }
-  }, [items, receiptId]);
+  }, [applyState, shortCode]);
 
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    // Coalesce bursts (e.g. a host save touching many rows) into one fetch.
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      void refreshState();
+    }, 150);
+  }, [refreshState]);
+
+  // Resume a previous guest session on this device.
+  useEffect(() => {
+    const storedToken = readStoredGuestToken(shortCode);
+    if (!storedToken) return;
+    guestTokenRef.current = storedToken;
+    void refreshState();
+  }, [refreshState, shortCode]);
+
+  // Live updates: the database broadcasts a data-free "changed" signal on this
+  // link's topic whenever the receipt, its items, participants or claims change.
   useEffect(() => {
     const supabase = getSupabaseClient();
     const channel = supabase
-      .channel(`receipt:${receiptId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'receipts',
-          filter: `id=eq.${receiptId}`,
-        },
-        (payload: RealtimePostgresChangesPayload<Receipt>) => {
-          const updated = payload.new as Receipt;
-          setReceipt((prev) => ({ ...prev, ...updated }));
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'receipt_items',
-          filter: `receipt_id=eq.${receiptId}`,
-        },
-        () => {
-          void refreshRealtimeState();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'item_claims' },
-        (payload: RealtimePostgresChangesPayload<ItemClaim>) => {
-          if (payload.eventType === 'INSERT') {
-            const newClaim = payload.new as ItemClaim;
-            if (itemIdSet.has(newClaim.item_id)) {
-              setClaims((prev) => {
-                if (prev.some((claim) => claim.id === newClaim.id)) return prev;
-                return [...prev, newClaim];
-              });
-            } else {
-              void refreshRealtimeState();
-            }
-          } else if (payload.eventType === 'UPDATE') {
-            const updated = payload.new as ItemClaim;
-            if (itemIdSet.has(updated.item_id)) {
-              setClaims((prev) => prev.map((claim) => (claim.id === updated.id ? { ...claim, ...updated } : claim)));
-            } else {
-              void refreshRealtimeState();
-            }
-          } else if (payload.eventType === 'DELETE') {
-            const oldClaim = payload.old as { id: string };
-            setClaims((prev) => prev.filter((claim) => claim.id !== oldClaim.id));
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'receipt_participants',
-          filter: `receipt_id=eq.${receiptId}`,
-        },
-        (payload: RealtimePostgresChangesPayload<Participant>) => {
-          const newParticipant = payload.new as Participant;
-          setParticipants((prev) => {
-            if (prev.some((participant) => participant.id === newParticipant.id)) return prev;
-            return [...prev, newParticipant];
-          });
-          void refreshRealtimeState();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'receipt_participants',
-          filter: `receipt_id=eq.${receiptId}`,
-        },
-        (payload: RealtimePostgresChangesPayload<Participant>) => {
-          if (payload.eventType === 'UPDATE') {
-            const updated = payload.new as Participant;
-            setParticipants((prev) =>
-              prev.map((participant) => (participant.id === updated.id ? { ...participant, ...updated } : participant))
-            );
-            setCurrentParticipant((prev) => (prev?.id === updated.id ? { ...prev, ...updated } : prev));
-          } else if (payload.eventType === 'DELETE') {
-            const deleted = payload.old as { id: string };
-            setParticipants((prev) => prev.filter((participant) => participant.id !== deleted.id));
-            setCurrentParticipant((prev) => (prev?.id === deleted.id ? null : prev));
-          }
-        }
-      )
+      .channel(`claim:${shortCode}`)
+      .on('broadcast', { event: 'changed' }, () => {
+        scheduleRefresh();
+      })
       .subscribe();
 
-    return () => {
-      supabase.removeChannel(channel);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') scheduleRefresh();
     };
-  }, [itemIdSet, receiptId, refreshRealtimeState]);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      supabase.removeChannel(channel);
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, [scheduleRefresh, shortCode]);
+
+  const startGuestSession = useCallback(
+    (session: GuestSessionResponse) => {
+      guestTokenRef.current = session.token;
+      writeStoredGuestToken(shortCode, session.token);
+      applyState(session.state);
+    },
+    [applyState, shortCode]
+  );
 
   const handleJoin = useCallback(async () => {
     if (!guestName.trim()) {
@@ -529,7 +469,6 @@ export function ClaimPageClient({
     setError(null);
 
     try {
-      const supabase = getSupabaseClient();
       const emoji = pickUniqueEmoji(
         participants
           .map((participant) => participant.emoji)
@@ -537,44 +476,47 @@ export function ClaimPageClient({
       );
       const color = COLORS[Math.floor(Math.random() * COLORS.length)];
 
-      const { data, error: insertError } = await supabase
-        .from('receipt_participants')
-        .insert({
-          receipt_id: receiptId,
-          display_name: guestName.trim(),
-          phone: guestPhone.trim() || null,
-          emoji,
-          color_token: color,
-          role: 'guest',
-        })
-        .select()
-        .single();
-
-      if (insertError) throw insertError;
-
-      setCurrentParticipant(data);
-      setPaymentStatus('unpaid');
-      setParticipants((prev) => {
-        if (prev.some((participant) => participant.id === data.id)) return prev;
-        return [...prev, data];
+      const session = await callGuestRpc<GuestSessionResponse>('guest_join', {
+        p_short_code: shortCode,
+        p_display_name: guestName.trim(),
+        p_phone: guestPhone.trim() || null,
+        p_emoji: emoji,
+        p_color_token: color,
       });
+      startGuestSession(session);
     } catch (err) {
       console.error('Failed to join:', err);
-      setError('Failed to join. Please try again.');
+      handleRpcError(err, 'Failed to join. Please try again.');
     } finally {
       setIsJoining(false);
     }
-  }, [guestName, guestPhone, participants, receiptId]);
+  }, [guestName, guestPhone, handleRpcError, participants, shortCode, startGuestSession]);
+
+  const handleSelectParticipant = useCallback(
+    async (participantId: string) => {
+      setIsJoining(true);
+      setError(null);
+
+      try {
+        const session = await callGuestRpc<GuestSessionResponse>('guest_claim_participant', {
+          p_short_code: shortCode,
+          p_participant_id: participantId,
+        });
+        startGuestSession(session);
+      } catch (err) {
+        console.error('Failed to continue as guest:', err);
+        handleRpcError(err, 'Could not continue as this guest. Please try again.');
+        void refreshState();
+      } finally {
+        setIsJoining(false);
+      }
+    },
+    [handleRpcError, refreshState, shortCode, startGuestSession]
+  );
 
   const handleClaimItem = useCallback(
     async (itemId: string) => {
       if (!currentParticipant || claimingItemId) return;
-
-      const item = items.find((entry) => entry.id === itemId);
-      if (!item) return;
-
-      const itemClaims = claims.filter((claim) => claim.item_id === itemId);
-      const existingClaim = itemClaims.find((claim) => claim.participant_id === currentParticipant.id);
 
       if (hasCurrentParticipantPaid) {
         setError('You have already paid and can no longer change your claims.');
@@ -585,116 +527,52 @@ export function ClaimPageClient({
       setError(null);
 
       try {
-        const supabase = getSupabaseClient();
-
-        if (existingClaim) {
-          const { error: deleteError } = await supabase.from('item_claims').delete().eq('id', existingClaim.id);
-          if (deleteError) throw deleteError;
-
-          setClaims((prev) => prev.filter((claim) => claim.id !== existingClaim.id));
-        } else {
-          const claimedPortion = itemClaims.reduce((sum, claim) => sum + Number(claim.portion || 0), 0);
-          const claimedAmountCents = itemClaims.reduce((sum, claim) => sum + claim.amount_cents, 0);
-          const remainingPortion = Math.max(0, item.quantity - claimedPortion);
-          const remainingAmountCents = Math.max(0, item.price_cents - claimedAmountCents);
-          const unitAmountCents = calculateClaimAmountCents(item, 1);
-          const defaultAmountCents =
-            remainingPortion > 0
-              ? Math.min(unitAmountCents, remainingAmountCents)
-              : remainingAmountCents;
-          const defaultPortion =
-            remainingPortion > 0
-              ? Math.min(1, calculateClaimPortion(item, defaultAmountCents))
-              : calculateClaimPortion(item, defaultAmountCents);
-
-          if (defaultAmountCents <= 0 || defaultPortion <= 0) {
-            setError('This item has already been fully claimed.');
-            return;
-          }
-
-          const { data, error: insertError } = await supabase
-            .from('item_claims')
-            .insert({
-              item_id: itemId,
-              participant_id: currentParticipant.id,
-              portion: defaultPortion,
-              amount_cents: defaultAmountCents,
-            })
-            .select()
-            .single();
-
-          if (insertError) throw insertError;
-
-          setClaims((prev) => (prev.some((claim) => claim.id === data.id) ? prev : [...prev, data]));
-        }
+        const data = await callGuestRpc<GuestReceiptResponse>('guest_toggle_claim', {
+          p_short_code: shortCode,
+          p_token: guestTokenRef.current,
+          p_item_id: itemId,
+        });
+        applyState(data);
       } catch (err) {
         console.error('Failed to update claim:', err);
-        setError('Failed to update claim. Please try again.');
+        handleRpcError(err, 'Failed to update claim. Please try again.');
+        void refreshState();
       } finally {
         setClaimingItemId(null);
       }
     },
-    [claimingItemId, claims, currentParticipant, hasCurrentParticipantPaid, items]
+    [applyState, claimingItemId, currentParticipant, handleRpcError, hasCurrentParticipantPaid, refreshState, shortCode]
   );
 
   const handleAdjustClaimQuantity = useCallback(
     async (itemId: string, nextPortion: number) => {
       if (!currentParticipant || claimingItemId) return;
 
-      const item = items.find((entry) => entry.id === itemId);
-      if (!item) return;
-
-      const itemClaims = claims.filter((claim) => claim.item_id === itemId);
-      const existingClaim = itemClaims.find((claim) => claim.participant_id === currentParticipant.id);
-      if (!existingClaim) return;
-
       if (hasCurrentParticipantPaid) {
         setError('You have already paid and can no longer change your claims.');
         return;
       }
 
-      const claimedByOthers = itemClaims
-        .filter((claim) => claim.participant_id !== currentParticipant.id)
-        .reduce((sum, claim) => sum + Number(claim.portion || 0), 0);
-      const maxPortion = Math.max(0, item.quantity - claimedByOthers);
-      const clampedPortion = Math.min(Math.max(0, nextPortion), maxPortion);
-
       setClaimingItemId(itemId);
       setError(null);
 
       try {
-        const supabase = getSupabaseClient();
-
-        if (clampedPortion <= 0) {
-          const { error: deleteError } = await supabase.from('item_claims').delete().eq('id', existingClaim.id);
-          if (deleteError) throw deleteError;
-          setClaims((prev) => prev.filter((claim) => claim.id !== existingClaim.id));
-          return;
-        }
-
-        const amountCents = calculateClaimAmountCents(item, clampedPortion);
-        const { error: updateError } = await supabase
-          .from('item_claims')
-          .update({ portion: clampedPortion, amount_cents: amountCents })
-          .eq('id', existingClaim.id);
-
-        if (updateError) throw updateError;
-
-        setClaims((prev) =>
-          prev.map((claim) =>
-            claim.id === existingClaim.id
-              ? { ...claim, portion: clampedPortion, amount_cents: amountCents }
-              : claim
-          )
-        );
+        const data = await callGuestRpc<GuestReceiptResponse>('guest_set_claim_portion', {
+          p_short_code: shortCode,
+          p_token: guestTokenRef.current,
+          p_item_id: itemId,
+          p_portion: Math.max(0, nextPortion),
+        });
+        applyState(data);
       } catch (err) {
         console.error('Failed to update claim quantity:', err);
-        setError('Failed to update claim. Please try again.');
+        handleRpcError(err, 'Failed to update claim. Please try again.');
+        void refreshState();
       } finally {
         setClaimingItemId(null);
       }
     },
-    [claimingItemId, claims, currentParticipant, hasCurrentParticipantPaid, items]
+    [applyState, claimingItemId, currentParticipant, handleRpcError, hasCurrentParticipantPaid, refreshState, shortCode]
   );
 
   const handleOpenCoverEditor = useCallback((itemId: string, claim: ItemClaim) => {
@@ -718,34 +596,33 @@ export function ClaimPageClient({
       setError(null);
 
       try {
-        const supabase = getSupabaseClient();
-        const { error: updateError } = await supabase
-          .from('item_claims')
-          .update({ amount_cents: nextAmount })
-          .eq('id', coverEditorClaim.id);
-
-        if (updateError) throw updateError;
-
-        setClaims((prev) =>
-          prev.map((claim) =>
-            claim.id === coverEditorClaim.id ? { ...claim, amount_cents: nextAmount } : claim
-          )
-        );
+        const data = await callGuestRpc<GuestReceiptResponse>('guest_set_claim_amount', {
+          p_short_code: shortCode,
+          p_token: guestTokenRef.current,
+          p_item_id: coverEditor.itemId,
+          p_amount_cents: nextAmount,
+        });
+        applyState(data);
         setCoverEditor(null);
       } catch (err) {
         console.error('Failed to update cover amount:', err);
-        setError('Failed to update cover amount. Please try again.');
+        handleRpcError(err, 'Failed to update cover amount. Please try again.');
+        void refreshState();
       } finally {
         setClaimingItemId(null);
       }
     },
     [
+      applyState,
       coverEditor,
       coverEditorClaim,
       coverEditorItem,
       coverEditorMaxCents,
       currentParticipant,
+      handleRpcError,
       hasCurrentParticipantPaid,
+      refreshState,
+      shortCode,
     ]
   );
 
@@ -790,36 +667,23 @@ export function ClaimPageClient({
       setError(null);
 
       try {
-        const supabase = getSupabaseClient();
-        const { error: updateError } = await supabase
-          .from('receipt_participants')
-          .update({
-            payment_status: 'paid',
-            paid_at: new Date().toISOString(),
-            payment_method: method,
-            payment_amount_cents: myGrandTotal,
-          })
-          .eq('id', currentParticipant.id);
-
-        if (updateError) throw updateError;
-
-        setPaymentStatus('paid');
-        setCurrentParticipant((prev) => (prev ? { ...prev, payment_status: 'paid' } : null));
-        setParticipants((prev) =>
-          prev.map((participant) =>
-            participant.id === currentParticipant.id ? { ...participant, payment_status: 'paid' } : participant
-          )
-        );
+        const data = await callGuestRpc<GuestReceiptResponse>('guest_mark_paid', {
+          p_short_code: shortCode,
+          p_token: guestTokenRef.current,
+          p_method: method,
+          p_amount_cents: myGrandTotal,
+        });
+        applyState(data);
         return true;
       } catch (err) {
         console.error('Failed to mark as paid:', err);
-        setError('Failed to update payment status. Please try again.');
+        handleRpcError(err, 'Failed to update payment status. Please try again.');
         return false;
       } finally {
         setIsMarkingPaid(false);
       }
     },
-    [currentParticipant, isMarkingPaid, myGrandTotal]
+    [applyState, currentParticipant, handleRpcError, isMarkingPaid, myGrandTotal, shortCode]
   );
 
   const handleMarkPaidAndContinue = useCallback(
@@ -899,7 +763,10 @@ export function ClaimPageClient({
     return options;
   }, [myGrandTotal, ownerProfile, receipt.merchant_name]);
 
-  const guestParticipants = participants.filter((participant) => participant.role !== 'owner');
+  // Only guests nobody has claimed yet can be picked from the list.
+  const guestParticipants = participants.filter(
+    (participant) => participant.role !== 'owner' && !participant.is_claimed
+  );
   const otherParticipants = participants.filter((participant) => participant.id !== currentParticipant?.id);
 
   const getItemClaimers = useCallback(
@@ -960,8 +827,7 @@ export function ClaimPageClient({
                       key={participant.id}
                       type="button"
                       onClick={() => {
-                        setCurrentParticipant(participant);
-                        setPaymentStatus(participant.payment_status === 'paid' ? 'paid' : 'unpaid');
+                        void handleSelectParticipant(participant.id);
                       }}
                       disabled={isJoining}
                       className="tablink-name-option"
@@ -1333,7 +1199,7 @@ export function ClaimPageClient({
           </div>
 
           {myGrandTotal > 0 ? (
-            paymentStatus === 'paid' ? (
+            hasCurrentParticipantPaid ? (
               <div className="tablink-paid-card">
                 <div className="tablink-paid-badge">
                   <CheckIcon />

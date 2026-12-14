@@ -352,9 +352,12 @@ export function subscribeToActivity(
     }
   }
 
-  // Set up realtime subscription
+  // Set up realtime subscription.
+  // The topic must be unique per subscriber: supabase-js returns the existing
+  // channel when a topic is reused, so the tab layout and the Activity screen
+  // would otherwise share one channel and tear each other down on unsubscribe.
   const channel = supabase
-    .channel(`activity:${userId}`)
+    .channel(`activity:${userId}:${Math.random().toString(36).slice(2, 10)}`)
     .on(
       'postgres_changes',
       {

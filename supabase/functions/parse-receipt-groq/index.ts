@@ -334,12 +334,29 @@ Deno.serve(async (req) => {
     if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
     if (req.method !== "POST") return json(405, { success: false, error: "Method Not Allowed" });
 
+    // Require a signed-in caller. The anon key alone is not enough: we resolve
+    // the bearer token to a real user and only parse images they uploaded.
+    const authHeader = req.headers.get("Authorization") ?? "";
+    const [authScheme, accessToken] = authHeader.split(" ");
+    if (authScheme?.toLowerCase() !== "bearer" || !accessToken) {
+      return json(401, { success: false, error: "Missing authorization token" });
+    }
+    const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(accessToken);
+    const user = authData?.user;
+    if (authError || !user) {
+      return json(401, { success: false, error: "Invalid session" });
+    }
+
     const body = (await req.json()) as ReceiptRequest;
     if (!body?.imagePath || typeof body.imagePath !== "string") {
       return json(400, { success: false, error: "Missing or invalid imagePath" });
     }
     if (body.imagePath.includes("..")) {
       return json(400, { success: false, error: "Invalid imagePath" });
+    }
+    // Uploads are stored as `${userId}/<file>`; reject paths outside the caller's folder.
+    if (!body.imagePath.startsWith(`${user.id}/`)) {
+      return json(403, { success: false, error: "You do not have access to this image" });
     }
 
     // 1) Signed URL
@@ -621,7 +638,7 @@ Examples:
         ? `Unparsed lines: ${parsed.unparsedLines.join(" | ")}`
         : null,
       raw: {
-        userId: body.userId ?? null,
+        userId: user.id,
         model: receiptModel,
         imagePath: body.imagePath,
       },
