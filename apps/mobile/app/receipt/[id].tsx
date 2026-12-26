@@ -147,6 +147,15 @@ function parseQuantityInput(value: string) {
   return Math.max(0.01, Number(parsed.toFixed(2)));
 }
 
+// The value the 1/3 / Half / Full presets split: the whole units the claim
+// touches (at least one), so "Half" means half of the item, not half of
+// whatever this person is already covering.
+function calculateCoverBaseCents(itemPriceCents: number, itemQuantity: number, portion: number) {
+  const quantity = itemQuantity > 0 ? itemQuantity : 1;
+  const units = Math.min(quantity, Math.max(1, Math.ceil(portion - 0.001)));
+  return calculateClaimAmountCents(itemPriceCents, itemQuantity, units);
+}
+
 function calculateClaimAmountCents(itemPriceCents: number, itemQuantity: number, portion: number) {
   const quantity = itemQuantity > 0 ? itemQuantity : 1;
   return Math.round((itemPriceCents * portion) / quantity);
@@ -1469,21 +1478,33 @@ export default function ReceiptDetailScreen() {
     }
 
     const itemPrice = dollarsToCents(parseCurrencyInput(editorItem.price));
-    const otherClaimedAmount = assignmentDraftClaims
-      .filter(c => c.participant_id !== claim.participant_id)
-      .reduce((sum, itemClaim) => sum + itemClaim.amount_cents, 0);
+    const itemQuantity = parseQuantityInput(editorItem.quantity);
+    const otherClaims = assignmentDraftClaims.filter(c => c.participant_id !== claim.participant_id);
+    const otherClaimedAmount = otherClaims.reduce((sum, itemClaim) => sum + itemClaim.amount_cents, 0);
     const maxAmountCents = Math.max(0, itemPrice - otherClaimedAmount);
-    const nextAmountCents = Math.min(Math.max(1, Math.round(amountCents)), maxAmountCents);
+    let nextAmountCents = Math.min(Math.max(1, Math.round(amountCents)), maxAmountCents);
 
     if (nextAmountCents <= 0) {
       Alert.alert('Fully Claimed', 'No remaining amount is available for this claim.');
       return;
     }
 
+    // Absorb rounding dust left by fractional splits (e.g. 3 x 1/3 of $10.00),
+    // matching guest_set_claim_amount on the server.
+    if (otherClaims.length > 0 && (maxAmountCents - nextAmountCents) * 2 <= otherClaims.length + 1) {
+      nextAmountCents = maxAmountCents;
+    }
+
+    // Keep the recorded share of the item in step with the money.
+    const quantity = itemQuantity > 0 ? itemQuantity : 1;
+    const nextPortion = itemPrice > 0
+      ? Math.max(0.0001, Math.round((nextAmountCents * quantity / itemPrice) * 10000) / 10000)
+      : 1;
+
     setAssignmentDraftClaims(current =>
       current.map(existingClaim =>
         existingClaim.participant_id === claim.participant_id
-          ? { ...existingClaim, amount_cents: nextAmountCents }
+          ? { ...existingClaim, amount_cents: nextAmountCents, portion: nextPortion }
           : existingClaim
       )
     );
@@ -2425,7 +2446,7 @@ export default function ReceiptDetailScreen() {
 
               const itemPrice = dollarsToCents(parseCurrencyInput(editorItem.price));
               const itemQuantity = parseQuantityInput(editorItem.quantity);
-              const selectedValueCents = calculateClaimAmountCents(itemPrice, itemQuantity, Number(claim.portion || 0));
+              const selectedValueCents = calculateCoverBaseCents(itemPrice, itemQuantity, Number(claim.portion || 0));
               const otherClaimedAmount = assignmentDraftClaims
                 .filter(itemClaim => itemClaim.participant_id !== claim.participant_id)
                 .reduce((sum, itemClaim) => sum + itemClaim.amount_cents, 0);
@@ -2433,7 +2454,8 @@ export default function ReceiptDetailScreen() {
               const options = [
                 { label: '1/3', amount: Math.round(selectedValueCents / 3) },
                 { label: 'Half', amount: Math.round(selectedValueCents / 2) },
-                { label: 'Full', amount: selectedValueCents },
+                // Full takes whatever is still unclaimed, up to the item value.
+                { label: 'Full', amount: Math.min(selectedValueCents, maxAmountCents) },
               ];
 
               return (
@@ -2453,7 +2475,7 @@ export default function ReceiptDetailScreen() {
                     </Pressable>
                   </View>
                   <Text style={s.coverModalContext}>
-                    Selected value {formatCurrency(selectedValueCents / 100)}
+                    Item value {formatCurrency(selectedValueCents / 100)}
                   </Text>
                   <View style={s.coverOptionGrid}>
                     {options.map(option => {

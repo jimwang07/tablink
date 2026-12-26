@@ -98,6 +98,15 @@ function calculateClaimAmountCents(item: ReceiptItem, portion: number): number {
   return Math.round((item.price_cents * portion) / quantity);
 }
 
+// The value the 1/3 / Half / Full presets split: the whole units the claim
+// touches (at least one), so "Half" means half of the item, not half of
+// whatever this person is already covering.
+function calculateCoverBaseCents(item: ReceiptItem, portion: number): number {
+  const quantity = item.quantity > 0 ? item.quantity : 1;
+  const units = Math.min(quantity, Math.max(1, Math.ceil(portion - 0.001)));
+  return calculateClaimAmountCents(item, units);
+}
+
 function formatDate(dateString: string | null): string {
   if (!dateString) return '';
   const date = new Date(dateString);
@@ -353,7 +362,7 @@ export function ClaimPageClient({ shortCode, initialState }: Props) {
       : 0;
   const coverEditorSelectedValueCents =
     coverEditorItem && coverEditorClaim
-      ? calculateClaimAmountCents(coverEditorItem, Number(coverEditorClaim.portion || 0))
+      ? calculateCoverBaseCents(coverEditorItem, Number(coverEditorClaim.portion || 0))
       : 0;
   const hasCurrentParticipantPaid = currentParticipant?.payment_status === 'paid';
 
@@ -1333,14 +1342,15 @@ export function ClaimPageClient({ shortCode, initialState }: Props) {
             </div>
 
             <div className="tablink-cover-context">
-              Selected amount value: {formatCents(coverEditorSelectedValueCents)}
+              Item value: {formatCents(coverEditorSelectedValueCents)}
             </div>
 
             <div className="tablink-cover-option-grid">
               {[
                 { label: '1/3', amount: Math.round(coverEditorSelectedValueCents / 3) },
                 { label: 'Half', amount: Math.round(coverEditorSelectedValueCents / 2) },
-                { label: 'Full', amount: coverEditorSelectedValueCents },
+                // Full takes whatever is still unclaimed, up to the item value.
+                { label: 'Full', amount: Math.min(coverEditorSelectedValueCents, coverEditorMaxCents) },
               ].map((option) => {
                 const isUnavailable = option.amount <= 0 || option.amount > coverEditorMaxCents;
                 return (
